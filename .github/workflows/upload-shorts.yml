@@ -2,8 +2,9 @@ name: Upload Shorts from Google Drive
 
 on:
   schedule:
-    # Runs once daily at 16:00 UTC (9:00 AM PT / 12:00 PM ET). Adjust anytime.
-    - cron: "0 16 * * *"
+    # Runs once daily at 15:23 UTC (7:23 AM PST / 8:23 AM PDT / 10:23 AM EST).
+    # Uses an off-peak minute (:23) to avoid GitHub Actions :00 top-of-hour cron congestion/drops.
+    - cron: "23 15 * * *"
   workflow_dispatch:
     inputs:
       max_uploads:
