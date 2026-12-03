@@ -2,10 +2,14 @@ name: Upload Shorts from Google Drive
 
 on:
   schedule:
-    # Runs once daily at 07:57 UTC (1:27 PM IST / 11:57 PM PST / 2:57 AM EST).
-    # Uses off-peak minute (:57) instead of 08:00 UTC (:00) to avoid GitHub cron drops
-    # and land right around 1:30 PM IST daily.
-    - cron: "57 7 * * *"
+    # 4 off-peak backup slots daily BEFORE 6:30 PM IST (13:00 UTC).
+    # DAILY_GUARD ensures at most 1 video uploads per IST day — if GitHub drops
+    # an earlier slot, a later slot automatically catches it, and YouTube's native
+    # publishAt flips the video PUBLIC at 6:30:00 PM IST sharp.
+    - cron: "23 4 * * *"   # 09:53 AM IST
+    - cron: "17 6 * * *"   # 11:47 AM IST
+    - cron: "43 8 * * *"   # 02:13 PM IST
+    - cron: "19 10 * * *"  # 03:49 PM IST
   workflow_dispatch:
     inputs:
       max_uploads:
@@ -21,6 +25,11 @@ on:
           - private
           - unlisted
           - public
+      auto_schedule:
+        description: "Auto-schedule video(s) to go public at 6:30 PM IST (via YouTube publishAt)"
+        required: false
+        type: boolean
+        default: true
       dry_run:
         description: "Dry run (list queued videos without uploading)"
         required: false
@@ -58,5 +67,8 @@ jobs:
           GDRIVE_POSTED_FOLDER_ID: ${{ secrets.GDRIVE_POSTED_FOLDER_ID }}
           MAX_UPLOADS_PER_RUN: ${{ inputs.max_uploads || '1' }}
           DEFAULT_PRIVACY: ${{ inputs.default_privacy || 'private' }}
+          AUTO_SCHEDULE: ${{ github.event_name == 'schedule' && 'true' || inputs.auto_schedule }}
+          PUBLISH_TIME_IST: "18:30"
+          DAILY_GUARD: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python scripts/upload_from_drive.py

@@ -25,6 +25,7 @@ import re
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,7 @@ DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 RETRIABLE_STATUS_CODES = {500, 502, 503, 504}
 CHUNK_SIZE = 10 * 1024 * 1024  # 10 MB chunks for large videos
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def require_env(name: str) -> str:
@@ -75,7 +77,7 @@ def list_folder_files(drive: Any, folder_id: str) -> list[dict[str, Any]]:
                 q=query,
                 orderBy="createdTime asc",
                 pageSize=100,
-                fields="nextPageToken, files(id, name, mimeType, size, createdTime, parents)",
+                fields="nextPageToken, files(id, name, mimeType, size, createdTime, modifiedTime, appProperties, parents)",
                 pageToken=page_token,
             )
             .execute()
@@ -99,13 +101,66 @@ def download_drive_file(drive: Any, file_id: str, dest: Path) -> None:
                 print(f"  Downloading {dest.name}: {pct}%", flush=True)
 
 
-def move_drive_file(drive: Any, file_id: str, from_folder: str, to_folder: str) -> None:
-    drive.files().update(
-        fileId=file_id,
-        addParents=to_folder,
-        removeParents=from_folder,
-        fields="id, parents",
-    ).execute()
+def move_drive_file(
+    drive: Any,
+    file_id: str,
+    from_folder: str,
+    to_folder: str,
+    uploaded_date_ist: str | None = None,
+) -> None:
+    kwargs: dict[str, Any] = {
+        "fileId": file_id,
+        "addParents": to_folder,
+        "removeParents": from_folder,
+        "fields": "id, parents, modifiedTime, appProperties",
+    }
+    if uploaded_date_ist:
+        kwargs["body"] = {"appProperties": {"uploadedDateIst": uploaded_date_ist}}
+    drive.files().update(**kwargs).execute()
+
+
+def already_uploaded_today_ist(drive: Any, posted_folder_id: str, now_ist: datetime) -> str | None:
+    """Return the video filename if a video was already moved into Posted today (IST), else None."""
+    today_str = now_ist.strftime("%Y-%m-%d")
+    posted_files = list_folder_files(drive, posted_folder_id)
+    for f in posted_files:
+        if Path(f["name"]).suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        app_props = f.get("appProperties") or {}
+        if app_props.get("uploadedDateIst") == today_str:
+            return f["name"]
+        mod = f.get("modifiedTime")
+        if mod:
+            try:
+                mod_dt = datetime.fromisoformat(mod.replace("Z", "+00:00")).astimezone(IST)
+                if mod_dt.strftime("%Y-%m-%d") == today_str:
+                    return f["name"]
+            except ValueError:
+                pass
+    return None
+
+
+def compute_publish_at_utc(
+    now_ist: datetime,
+    publish_time_ist: str,
+    day_offset: int = 0,
+) -> str:
+    """
+    Compute the next valid YouTube publishAt ISO-8601 UTC timestamp for the given HH:MM IST time.
+    Ensures at least 15 minutes of future buffer; if today's slot has passed (or is within 15 min),
+    schedules starting tomorrow at the same IST time.
+    """
+    try:
+        hour_s, min_s = publish_time_ist.strip().split(":")
+        hour, minute = int(hour_s), int(min_s)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: Invalid PUBLISH_TIME_IST '{publish_time_ist}' (expected HH:MM)") from exc
+
+    target_ist = now_ist.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target_ist <= now_ist + timedelta(minutes=15):
+        target_ist += timedelta(days=1)
+    target_ist += timedelta(days=day_offset)
+    return target_ist.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def fallback_title_from_stem(stem: str) -> str:
@@ -121,6 +176,7 @@ def load_metadata(
     stem: str,
     sidecar_path: Path | None,
     default_privacy: str,
+    auto_publish_at: str | None = None,
 ) -> dict[str, Any]:
     meta: dict[str, Any] = {}
     if sidecar_path and sidecar_path.exists():
@@ -140,7 +196,7 @@ def load_metadata(
     if privacy not in {"private", "unlisted", "public"}:
         privacy = default_privacy
 
-    publish_at = meta.get("publishAt")
+    publish_at = meta.get("publishAt") or auto_publish_at
     status_block: dict[str, Any] = {
         "privacyStatus": "private" if publish_at else privacy,
         "selfDeclaredMadeForKids": bool(meta.get("madeForKids", False)),
@@ -225,6 +281,23 @@ def main() -> int:
         help="Fallback privacy status when not set in sidecar JSON (default: private).",
     )
     parser.add_argument(
+        "--auto-schedule",
+        action="store_true",
+        default=os.environ.get("AUTO_SCHEDULE", "").lower() in {"1", "true", "yes"},
+        help="Auto-schedule uploaded videos to go public daily at --publish-time-ist via YouTube publishAt.",
+    )
+    parser.add_argument(
+        "--publish-time-ist",
+        default=os.environ.get("PUBLISH_TIME_IST", "18:30"),
+        help="Daily IST publish time in HH:MM 24h format (default: 18:30 = 6:30 PM IST).",
+    )
+    parser.add_argument(
+        "--daily-guard",
+        action="store_true",
+        default=os.environ.get("DAILY_GUARD", "").lower() in {"1", "true", "yes"},
+        help="Skip uploading if a video was already moved to Posted today (IST).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         default=os.environ.get("DRY_RUN", "").lower() in {"1", "true", "yes"},
@@ -234,11 +307,26 @@ def main() -> int:
 
     ready_folder_id = require_env("GDRIVE_READY_FOLDER_ID")
     posted_folder_id = require_env("GDRIVE_POSTED_FOLDER_ID")
+    now_ist = datetime.now(IST)
+    today_ist = now_ist.strftime("%Y-%m-%d")
 
     drive_creds = build_credentials("GOOGLE_REFRESH_TOKEN", DRIVE_SCOPES)
     yt_creds = build_credentials("YOUTUBE_REFRESH_TOKEN", YOUTUBE_SCOPES)
     drive = build("drive", "v3", credentials=drive_creds, cache_discovery=False)
     youtube = build("youtube", "v3", credentials=yt_creds, cache_discovery=False)
+
+    if args.daily_guard and not args.dry_run:
+        already = already_uploaded_today_ist(drive, posted_folder_id, now_ist)
+        if already:
+            print(
+                f"Daily guard: '{already}' was already uploaded today ({today_ist} IST). "
+                "Skipping backup cron slot."
+            )
+            append_step_summary([
+                "### YouTube Shorts Uploader",
+                f"- Skipped backup cron slot: `{already}` already uploaded today (`{today_ist}` IST).",
+            ])
+            return 0
 
     items = list_folder_files(drive, ready_folder_id)
     by_name = {f["name"]: f for f in items}
@@ -257,7 +345,7 @@ def main() -> int:
     summary_lines = ["### YouTube Shorts Uploader Results", ""]
 
     uploaded_count = 0
-    for item in video_items[: args.max_uploads]:
+    for idx, item in enumerate(video_items[: args.max_uploads]):
         name = item["name"]
         stem = Path(name).stem
         size_mb = int(item.get("size", 0)) / (1024 * 1024)
@@ -276,16 +364,24 @@ def main() -> int:
                 sidecar_path = tmp / sidecar_item["name"]
                 download_drive_file(drive, sidecar_item["id"], sidecar_path)
 
-            body = load_metadata(stem, sidecar_path, args.default_privacy)
+            auto_publish_at = (
+                compute_publish_at_utc(now_ist, args.publish_time_ist, day_offset=idx)
+                if args.auto_schedule
+                else None
+            )
+            body = load_metadata(stem, sidecar_path, args.default_privacy, auto_publish_at=auto_publish_at)
             print(f"  Title:   {body['snippet']['title']}")
             print(f"  Privacy: {body['status']['privacyStatus']}")
             if body["status"].get("publishAt"):
-                print(f"  Publish: {body['status']['publishAt']}")
+                pub_utc = body["status"]["publishAt"]
+                pub_ist = datetime.fromisoformat(pub_utc.replace("Z", "+00:00")).astimezone(IST)
+                print(f"  Publish: {pub_utc} ({pub_ist.strftime('%Y-%m-%d %I:%M %p IST')})")
 
             if args.dry_run:
                 print("  [DRY RUN] Skipping download, YouTube upload, and Drive move.")
+                sched_note = f", scheduled `{body['status']['publishAt']}`" if body["status"].get("publishAt") else ""
                 summary_lines.append(
-                    f"- **[DRY RUN]** `{name}` -> `{body['snippet']['title']}` ({body['status']['privacyStatus']})"
+                    f"- **[DRY RUN]** `{name}` -> `{body['snippet']['title']}` ({body['status']['privacyStatus']}{sched_note})"
                 )
                 continue
 
@@ -304,7 +400,12 @@ def main() -> int:
 
             video_id = result["id"]
             video_url = f"https://youtube.com/shorts/{video_id}"
+            ret_status = result.get("status") or {}
             print(f"  Uploaded! Video ID: {video_id} ({video_url})")
+            print(
+                f"  YouTube Status: privacy={ret_status.get('privacyStatus')} "
+                f"publishAt={ret_status.get('publishAt')}"
+            )
 
             if thumb_item:
                 thumb_path = tmp / thumb_item["name"]
@@ -318,8 +419,8 @@ def main() -> int:
                 except HttpError as err:
                     print(f"  Warning: Could not set thumbnail (channel may need phone verification): {err}")
 
-            # Move processed files to Posted folder in Google Drive
-            move_drive_file(drive, item["id"], ready_folder_id, posted_folder_id)
+            # Move processed files to Posted folder in Google Drive (tag video with IST upload date)
+            move_drive_file(drive, item["id"], ready_folder_id, posted_folder_id, uploaded_date_ist=today_ist)
             if sidecar_item:
                 move_drive_file(drive, sidecar_item["id"], ready_folder_id, posted_folder_id)
             if thumb_item:
@@ -327,8 +428,9 @@ def main() -> int:
             print("  Moved files to Drive Posted folder.")
 
             uploaded_count += 1
+            sched_note = f", scheduled `{ret_status.get('publishAt')}`" if ret_status.get("publishAt") else ""
             summary_lines.append(
-                f"- Uploaded `{name}` -> [{body['snippet']['title']}]({video_url}) (`{body['status']['privacyStatus']}`)"
+                f"- Uploaded `{name}` -> [{body['snippet']['title']}]({video_url}) (`{ret_status.get('privacyStatus', body['status']['privacyStatus'])}`{sched_note})"
             )
 
     append_step_summary(summary_lines)
