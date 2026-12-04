@@ -1,15 +1,14 @@
 name: Upload Shorts from Google Drive
 
 on:
-  schedule:
-    # 4 off-peak backup slots daily BEFORE 6:30 PM IST (13:00 UTC).
-    # DAILY_GUARD ensures at most 1 video uploads per IST day — if GitHub drops
-    # an earlier slot, a later slot automatically catches it, and YouTube's native
-    # publishAt flips the video PUBLIC at 6:30:00 PM IST sharp.
-    - cron: "23 4 * * *"   # 09:53 AM IST
-    - cron: "17 6 * * *"   # 11:47 AM IST
-    - cron: "43 8 * * *"   # 02:13 PM IST
-    - cron: "19 10 * * *"  # 03:49 PM IST
+  # Temporarily paused through Dec 10, 2026 because Ep #08-#13 are already natively
+  # scheduled inside YouTube Studio for Dec 5-Dec 10 at 6:30 PM IST.
+  # Uncomment on Dec 11 (or continue batch-scheduling via workflow_dispatch).
+  # schedule:
+  #   - cron: "23 4 * * *"   # 09:53 AM IST
+  #   - cron: "17 6 * * *"   # 11:47 AM IST
+  #   - cron: "43 8 * * *"   # 02:13 PM IST
+  #   - cron: "19 10 * * *"  # 03:49 PM IST
   workflow_dispatch:
     inputs:
       max_uploads:
